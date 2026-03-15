@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+
+# Fetch latest tags for a docker image or a list of images under an account: `dockertags <image_name>`
+function dockertags() {
+  local term1 term2 url response http_code json_response repos tags
+
+  # Check for invalid patterns (more than one slash)
+  if [[ "$1" == */*/* ]]; then
+    echo "Please use 'account' or 'account/image' format."
+    return 1
+  fi
+
+  # Determine if it's an account or an image
+  IFS='/' read -r term1 term2 <<< "$1"
+
+  if [ -z "$term2" ]; then
+    # Single term case: fetch repositories for that account
+    url="https://registry.hub.docker.com/v2/repositories/$term1/?page_size=100"
+  else
+    # Two-part input case: fetch latest tags
+    url="https://registry.hub.docker.com/v2/repositories/$1/tags/?page_size=100"
+  fi
+
+  # Perform API call and capture both response and status code
+  response=$(curl -s -w "%{http_code}" "$url")
+
+  # Extract HTTP code and JSON response
+  http_code="${response: -3}"
+  json_response="${response:0:${#response}-3}"
+
+  if [[ "$http_code" -ne 200 ]]; then
+    if [ -z "$term2" ]; then
+      echo "No repositories found for account '$term1'. Please check if the account exists."
+    else
+      echo "The image '$1' does not exist."
+    fi
+    return 1
+  fi
+
+  if [ -z "$term2" ]; then
+    repos=$(echo "$json_response" | jq -r '.results[].name' 2>/dev/null)
+
+    if [ -z "$repos" ]; then
+      echo "No repositories found for account '$term1'."
+    else
+      echo "Found repositories under '$term1':"
+      echo
+      echo "$repos"
+
+      # Pagination hint
+      next_url=$(echo "$json_response" | jq -r '.next // empty' 2>/dev/null)
+      if [[ -n "$next_url" ]]; then
+        echo "Next page: $next_url" >&2
+      fi
+    fi
+  else
+    tags=$(echo "$json_response" | jq -r '.results[] | select(.name) | .name' 2>/dev/null | sort -V -r)
+
+    if [ -z "$tags" ]; then
+      echo "The image '$1' exists but has no valid tags."
+    else
+      echo "$tags"
+
+      # Pagination hint
+      next_url=$(echo "$json_response" | jq -r '.next // empty' 2>/dev/null)
+      if [[ -n "$next_url" ]]; then
+        echo "Next page: $next_url" >&2
+      fi
+    fi
+  fi
+}
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: dockertags <image_name>"
+    exit 1
+fi
+
+dockertags "$@"
