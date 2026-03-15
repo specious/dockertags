@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 
+set -euo pipefail
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || { echo "Please install $1" >&2; exit 1; }
+}
+
+require curl
+require jq
+
 # Fetch latest tags for a docker image or a list of images under an account: `dockertags <image_name>`
 function dockertags() {
   local term1 term2 url response http_code json_response repos tags
