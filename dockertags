@@ -148,6 +148,8 @@ show_version() {
 main() {
   local page_size=100 quiet=false latest=false registry repo image
 
+  local args=()
+
   while [[ $# -gt 0 ]]; do
     case $1 in
       -q|--quiet) quiet=true; shift ;;
@@ -155,14 +157,19 @@ main() {
       --page-size=*) page_size="${1#*=}"; shift ;;
       -v|--version) show_version ;;
       -h|--help) usage ;;
+      --) shift; break ;; # Explicit end of options
       -*) die "Unknown option: $1" ;;
-      *) break ;;
+      *) args+=("$1"); shift ;;
     esac
   done
 
-  debug "page size: $page_size"
+  # Remaining args after `--`
+  while [[ $# -gt 0 ]]; do
+    args+=("$1"); shift
+  done
 
-  local image="${1:-}"
+  # Image is the first positional argument
+  local image="${args[0]:-}"
 
   [[ -z "$image" ]] && usage
 
