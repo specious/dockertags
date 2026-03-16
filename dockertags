@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
+
+VERSION="0.0.0-pre-release"
+
+debug() {
+  [[ "${DEBUG:-}" == "1" ]] && echo "DEBUG: $*" >&2 || return 0
+}
 
 require() {
   command -v "$1" >/dev/null 2>&1 || { echo "Please install $1" >&2; exit 1; }
@@ -9,79 +14,198 @@ require() {
 require curl
 require jq
 
-# Fetch latest tags for a docker image or a list of images under an account: `dockertags <image_name>`
-function dockertags() {
-  local term1 term2 url response http_code json_response repos tags
+# Extendable container registry URL lookup table
+declare -A REGISTRY_URL=(
+  ["docker.io"]="https://registry.hub.docker.com/v2/repositories/%s/tags/?page_size=%s"
+  ["docker.io.account"]="https://registry.hub.docker.com/v2/repositories/%s/?page_size=%s"
+  ["ghcr.io"]="https://ghcr.io/v2/%s/tags/list?n=%s"
+  ["quay.io"]="https://quay.io/api/v1/repository/%s/tag/?limit=%s&onlyActiveTags=true"
+  ["gcr.io"]="https://gcr.io/v2/%s/tags/list?n=%s"
+  ["registry.k8s.io"]="https://registry.k8s.io/v2/%s/tags/list?n=%s"
+)
 
-  # Check for invalid patterns (more than one slash)
-  if [[ "$1" == */*/* ]]; then
-    echo "Please use 'account' or 'account/image' format."
-    return 1
-  fi
+# JSON parser mapping to parse the reponse
+declare -A REGISTRY_PARSER=(
+  ["docker.io"]='.results[] | select(.name != null) | .name'
+  ["docker.io.account"]='.results[].name'
+  ["ghcr.io"]='.tags[]? | select(. != null)'
+  ["quay.io"]='.tags[].name | select(. != null)'
+  ["gcr.io"]='.tags[]?'
+  ["registry.k8s.io"]='.tags[]?'
+)
 
-  # Determine if it's an account or an image
-  IFS='/' read -r term1 term2 <<< "$1"
+detect_registry() {
+  case "${1:-}" in
+    docker.io/*)
+      echo "docker.io|${1#docker.io/}" ;;
+    ghcr.io/*)
+      echo "ghcr.io|${1#ghcr.io/}" ;;
+    quay.io/*)
+      echo "quay.io|${1#quay.io/}" ;;
+    gcr.io/*)
+      echo "gcr.io|${1#gcr.io/}" ;;
+    registry.k8s.io/*)
+      echo "registry.k8s.io|${1#registry.k8s.io/}" ;;
+    *)
+      echo "docker.io|${1:-}" ;;
+  esac
+}
 
-  if [ -z "$term2" ]; then
-    # Single term case: fetch repositories for that account
-    url="https://registry.hub.docker.com/v2/repositories/$term1/?page_size=100"
+check_official_image() {
+  # Quick check for well known official images
+  [[ "$repo" =~ ^(alpine|busybox|node|nginx|redis|postgres|python|ubuntu|debian|fedora|golang|wordpress|mysql|mariadb|mongo)$ ]] && return 0
+
+  debug "check_official_image() didn't spot an obvious official image"
+
+  # Check if library/$repo exists via HEAD request (fast)
+  http_code=$(curl -s -I -o /dev/null -w "%{http_code}" "https://registry.hub.docker.com/v2/repositories/library/$repo/tags/")
+
+  debug "check_official_image() official image check returned http code: $http_code"
+
+  [[ "$http_code" == "200" ]] && return 0 || return 1
+}
+
+check_account_mode() {
+  [[ "$registry" == "docker.io" && "$repo" != */* ]] && ! check_official_image
+}
+
+build_url() {
+  if [[ "$is_account_mode" == true ]]; then
+    debug "building url for account: $repo" # $repo is actually the account
+    printf "${REGISTRY_URL[$registry.account]}" "$repo" "$page_size"
   else
-    # Two-part input case: fetch latest tags
-    url="https://registry.hub.docker.com/v2/repositories/$1/tags/?page_size=100"
-  fi
+    debug "building url to list tags for: $repo"
+    local target_repo="$repo"
 
-  # Perform API call and capture both response and status code
-  response=$(curl -s -w "%{http_code}" "$url")
+    # Special case for docker.io - detect "official images" and look them up as `library/repo`
+    [[ "$registry" == "docker.io" && "$repo" != */* ]] && target_repo="library/$repo"
 
-  # Extract HTTP code and JSON response
-  http_code="${response: -3}"
-  json_response="${response:0:${#response}-3}"
-
-  if [[ "$http_code" -ne 200 ]]; then
-    if [ -z "$term2" ]; then
-      echo "No repositories found for account '$term1'. Please check if the account exists."
-    else
-      echo "The image '$1' does not exist."
-    fi
-    return 1
-  fi
-
-  if [ -z "$term2" ]; then
-    repos=$(echo "$json_response" | jq -r '.results[].name' 2>/dev/null)
-
-    if [ -z "$repos" ]; then
-      echo "No repositories found for account '$term1'."
-    else
-      echo "Found repositories under '$term1':"
-      echo
-      echo "$repos"
-
-      # Pagination hint
-      next_url=$(echo "$json_response" | jq -r '.next // empty' 2>/dev/null)
-      if [[ -n "$next_url" ]]; then
-        echo "Next page: $next_url" >&2
-      fi
-    fi
-  else
-    tags=$(echo "$json_response" | jq -r '.results[] | select(.name) | .name' 2>/dev/null | sort -V -r)
-
-    if [ -z "$tags" ]; then
-      echo "The image '$1' exists but has no valid tags."
-    else
-      echo "$tags"
-
-      # Pagination hint
-      next_url=$(echo "$json_response" | jq -r '.next // empty' 2>/dev/null)
-      if [[ -n "$next_url" ]]; then
-        echo "Next page: $next_url" >&2
-      fi
-    fi
+    printf "${REGISTRY_URL[$registry]}" "$target_repo" "$page_size"
   fi
 }
 
-if [[ $# -eq 0 ]]; then
-    echo "Usage: dockertags <image_name>"
-    exit 1
-fi
+fetch_response() {
+  curl -s -L -w "%{http_code}" --max-time 10 "$url" 2>/dev/null || echo "500"
+}
 
-dockertags "$@"
+parse_response() {
+  local mode="$([[ "$is_account_mode" == true ]] && echo ".account" || echo "")"
+  local parser="${REGISTRY_PARSER[$registry$mode]}"
+
+  echo "$json_response" | jq -r "$parser" 2>/dev/null || echo ""
+}
+
+filter_tags() {
+  if [[ "$latest" == true ]]; then
+    grep -E '^(latest|[0-9]+(\.[0-9]+){2,}|v[0-9]+(\.[0-9]+){2,})' | sort -V -r | head -20
+  else
+    cat
+  fi
+}
+
+show_pagination_hint() {
+  [[ "$quiet" == false && "$registry" == "docker.io" ]] || return 0
+  next_url=$(echo "$json_response" | jq -r '.next // empty' 2>/dev/null)
+  [[ -n "$next_url" ]] && echo "… (more available)" >&2
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF >&2
+Usage: $(basename "$0") [OPTIONS] IMAGE
+Fetch Docker image tags from multiple registries
+
+Options:
+  -q, --quiet     Suppress pagination notices
+  -l, --latest    Show latest/semver tags only
+  --page-size=N   API page size (default: 100)
+  -v, --version   Show version
+  -h, --help      Show this help
+
+Examples:
+  $(basename "$0") node
+  $(basename "$0") busybox
+  $(basename "$0") grafana (list repositories under 'grafana')
+  $(basename "$0") grafana/loki
+  $(basename "$0") docker.io/grafana/loki
+  $(basename "$0") gcr.io/cloud-builders/docker
+  $(basename "$0") quay.io/keycloak/keycloak
+  $(basename "$0") registry.k8s.io/kube-proxy
+  $(basename "$0") ghcr.io/hadolint/hadolint (current get a 401 without an access token)
+EOF
+  exit 0
+}
+
+show_version() {
+  echo "dockertags $VERSION"
+  exit 0
+}
+
+main() {
+  local page_size=100 quiet=false latest=false registry repo image
+
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -q|--quiet) quiet=true; shift ;;
+      -l|--latest) latest=true; shift ;;
+      --page-size=*) page_size="${1#*=}"; shift ;;
+      -v|--version) show_version ;;
+      -h|--help) usage ;;
+      -*) die "Unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  debug "page size: $page_size"
+
+  local image="${1:-}"
+
+  [[ -z "$image" ]] && usage
+
+  IFS='|' read -r registry repo <<< "$(detect_registry "$image")"
+
+  [[ -z "${REGISTRY_URL[$registry]}" ]] && die "Unsupported container registry: $image"
+  [[ "$repo" == */*/* ]] && die "Please use 'account' or 'account/image' format"
+
+  debug "registry=$registry"
+  debug "repo=$repo"
+
+  local is_account_mode
+
+  if check_account_mode; then
+    is_account_mode=true
+  else
+    is_account_mode=false
+  fi
+
+  debug "is_account_mode was set to: $is_account_mode"
+
+  # Build URL
+  url=$(build_url)
+
+  debug "url=$url"
+
+  # API request
+  response=$(fetch_response)
+  http_code="${response: -3}"
+  json_response="${response%???}"
+
+  # Return if no results served
+  [[ "$http_code" != "200" ]] && die "$( [[ "$is_account_mode" == true ]] && echo "No repositories for '$repo'" || echo "No tags for '$repo'") [$registry] (HTTP $http_code)"
+
+  # Parse
+  tags=$(parse_response)
+  [[ -z "$tags" ]] && die "No $($is_account_mode && echo "repositories" || echo "tags") found for '$repo'"
+
+  # Output
+  echo "$tags" | filter_tags
+
+  # Optional pagination hint
+  show_pagination_hint
+}
+
+main "$@"
