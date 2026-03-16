@@ -65,23 +65,17 @@ check_official_image() {
   [[ "$http_code" == "200" ]] && return 0 || return 1
 }
 
-check_account_mode() {
-  [[ "$registry" == "docker.io" && "$repo" != */* ]] && ! check_official_image
+detect_account_mode() {
+  [[ "$registry" == "docker.io" && "$repo" != */* ]] && ! check_official_image && echo ".account"
 }
 
 build_url() {
-  if [[ "$is_account_mode" == true ]]; then
-    debug "building url for account: $repo" # $repo is actually the account
-    printf "${REGISTRY_URL[$registry.account]}" "$repo" "$page_size"
-  else
-    debug "building url to list tags for: $repo"
-    local target_repo="$repo"
+  local target_repo="$repo"
 
-    # Special case for docker.io - detect "official images" and look them up as `library/repo`
-    [[ "$registry" == "docker.io" && "$repo" != */* ]] && target_repo="library/$repo"
+  # Special case for docker.io - detect "official images" and look them up as `library/repo`
+  [[ "$registry" == "docker.io" && "$repo" != */* && "$mode" != ".account" ]] && target_repo="library/$repo"
 
-    printf "${REGISTRY_URL[$registry]}" "$target_repo" "$page_size"
-  fi
+  printf "${REGISTRY_URL[$registry$mode]}" "$target_repo" "$page_size"
 }
 
 fetch_response() {
@@ -89,13 +83,13 @@ fetch_response() {
 }
 
 parse_response() {
-  local mode="$([[ "$is_account_mode" == true ]] && echo ".account" || echo "")"
   local parser="${REGISTRY_PARSER[$registry$mode]}"
 
   echo "$json_response" | jq -r "$parser" 2>/dev/null || echo ""
 }
 
 filter_tags() {
+  # CAVEAT: Only filters/sorts tags returned in the first page of results
   if [[ "$latest" == true ]]; then
     grep -E '^(latest|[0-9]+(\.[0-9]+){2,}|v[0-9]+(\.[0-9]+){2,})' | sort -V -r | head -20
   else
@@ -181,15 +175,9 @@ main() {
   debug "registry=$registry"
   debug "repo=$repo"
 
-  local is_account_mode
+  local mode=$(detect_account_mode)
 
-  if check_account_mode; then
-    is_account_mode=true
-  else
-    is_account_mode=false
-  fi
-
-  debug "is_account_mode was set to: $is_account_mode"
+  debug $([[ "$mode" == ".account" ]] && echo "mode: account" || echo "mode: tags")
 
   # Build URL
   url=$(build_url)
@@ -202,11 +190,11 @@ main() {
   json_response="${response%???}"
 
   # Return if no results served
-  [[ "$http_code" != "200" ]] && die "$( [[ "$is_account_mode" == true ]] && echo "No repositories for '$repo'" || echo "No tags for '$repo'") [$registry] (HTTP $http_code)"
+  [[ "$http_code" != "200" ]] && die "$( [[ "$mode" == ".account" ]] && echo "No repositories for '$repo'" || echo "No tags for '$repo'") [$registry] (HTTP $http_code)"
 
   # Parse
   tags=$(parse_response)
-  [[ -z "$tags" ]] && die "No $($is_account_mode && echo "repositories" || echo "tags") found for '$repo'"
+  [[ -z "$tags" ]] && die "No $([[ "$mode" == ".account" ]] && echo "repositories" || echo "tags") found for '$repo'"
 
   # Output
   echo "$tags" | filter_tags
